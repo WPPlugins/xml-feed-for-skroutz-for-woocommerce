@@ -110,8 +110,14 @@ class Dicha_Skroutz_Feed_Creator {
 
 		// echo '<pre>'; print_r( $this->options ); echo '</pre>';
 
+		// Add compatibility with RightPress - Pricepep - WooCommerce Dynamic Pricing, Discounts & Fees
+		add_filter( 'rp_wcdpd_request_is_product_feed', '__return_true' );
+
 		// Build product data for export
 		$this->build_product_export_data();
+
+		// Add compatibility with RightPress - Pricepep - WooCommerce Dynamic Pricing, Discounts & Fees
+		remove_filter( 'rp_wcdpd_request_is_product_feed', '__return_true' );
 
 		// Create XML and save
 		$this->saveXML();
@@ -203,6 +209,8 @@ class Dicha_Skroutz_Feed_Creator {
 				);
 
 				$data_contain_no_errors = $this->detect_data_errors( $node_data );
+
+				$node_data = apply_filters( 'dicha_skroutz_feed_custom_node_data', $node_data, $product, [], $this->feed_type );
 
 				if ( $data_contain_no_errors ) {
 					$this->products_for_export[ $unique_id ] = $node_data;
@@ -330,7 +338,7 @@ class Dicha_Skroutz_Feed_Creator {
 					if ( ! isset( $variations_groups[ $unique_key ] ) ) {
 						$variations_groups[ $unique_key ] = [
 							'unique_id'        => $unique_key,
-							'group_name'       => $this->data_helper->skroutz_get_name( $product, $group_name ),
+							'group_name'       => $this->data_helper->skroutz_get_name( $product, $group_name, $variation ),
 							'group_variations' => [ $variation ]
 						];
 					}
@@ -368,6 +376,8 @@ class Dicha_Skroutz_Feed_Creator {
 
 						// check if errors exist
 						$data_contain_no_errors = $this->detect_data_errors( $node_data );
+
+						$node_data = apply_filters( 'dicha_skroutz_feed_custom_node_data', $node_data, $product, $variations_group, $this->feed_type );
 
 						if ( $data_contain_no_errors ) {
 							$this->products_for_export[ $variations_group['unique_id'] ] = $node_data;
@@ -760,11 +770,12 @@ class Dicha_Skroutz_Feed_Creator {
 			$variable_group_data['additional_imageurl'] = $group_additional_images;
 		}
 
-		// if size or color empty, then don't add in array, to keep original parent data
+		// if color empty, then don't add in array, to keep original parent data
 		if ( ! empty( $group_color ) ) {
 			$variable_group_data['color'] = $group_color;
 		}
 
+		// if size empty, then don't add in array, to keep original parent data
 		if ( ! empty( $group_sizes ) ) {
 			$variable_group_data['size'] = implode( ',', $group_sizes );
 		}
