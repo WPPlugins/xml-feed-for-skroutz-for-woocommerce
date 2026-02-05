@@ -407,7 +407,7 @@ class Dicha_Skroutz_Feed_Creator {
 	 *
 	 * @return void
 	 */
-	public function create_feed_manual_mode() {
+	public function create_feed_manual_mode(): void {
 
 		$feed_generation_result = $this->create_feed();
 		$result_param_value     = $feed_generation_result ? 1 : 0;
@@ -580,14 +580,15 @@ class Dicha_Skroutz_Feed_Creator {
 		}
 
 		$group_color         = $group_image = $group_link = $group_sku = '';
-		$variable_group_data = $group_sizes = $group_additional_images = $variation_nodes = [];
+		$variable_group_data = $group_sizes = $variation_nodes = [];
+		$group_additional_images = null;
 
 		// Get parent stock if manage stock happens on parent level
 		// if this happens, stock status field (instock/outofstock/backorder) disappears from variations tabs
 		// To set stock for a single variation, you should enable manage stock and add stock quantity
 		$parent_manages_stock = $parent_product->managing_stock();
 		$parent_stock         = $parent_manages_stock ? max( $parent_product->get_stock_quantity(), 0 ) : false;
-		$group_quantity       = $parent_stock !== false ? $parent_stock : 0;
+		$group_quantity       = 0;
 
 		// Get parent weight - If it's empty, try to get weight if exists on any variation
 		$group_weight = $this->data_helper->skroutz_get_weight( $parent_product );
@@ -595,9 +596,21 @@ class Dicha_Skroutz_Feed_Creator {
 		// parent main product image
 		$parent_main_image = $this->data_helper->skroutz_get_main_image_url( $parent_product );
 
-		// if parent product has only one group (usually just size variations, without non-size attrs), then keep parent mpn for whole group
-		// if multiple groups exist, leave empty so that later gets filled with a variation's sku (avoid duplicate sku in different groups)
-		if ( $groups_count === 1 ) {
+		/**
+		 * Group MPN calculation notes.
+		 *
+		 * If the parent product has only one group with size variations only (without any non-size attrs), then set parent MPN as the group MPN.
+		 * This way, the parent node will have the parent MPN, and the size variations sub-nodes will have their own variation MPN.
+		 *
+		 * If multiple groups exist (when size and non-size variations exist), we skip setting a parent MPN at this point,
+		 * so that it gets filled later with the first variation's sku. This way, we avoid a duplicate MPN notice, because
+		 * we avoid using the same parent MPN in different groups/nodes.
+		 *
+		 * If only one group exists AND there are no size variations, then this product will have only one non-size variation,
+		 * so skip setting a group MPN, so that the group MPN will be the single variation's SKU.
+		 *
+		 */
+		if ( $has_size_variations && $groups_count === 1 ) {
 			$group_sku = $this->data_helper->skroutz_get_mpn( $parent_product );
 		}
 
@@ -632,7 +645,8 @@ class Dicha_Skroutz_Feed_Creator {
 			$variation_manages_stock = $variation->get_manage_stock();
 
 			// if variation not managing stock, but parent does, then variation quantity equals parent quantity
-			// in this rare edge case, the total parent stock will not match with the variations' stock sum, but it is  more correct in this way
+			// in this case, the variation stock will be added to the total group stock, which will make it greater than parent stock
+			// (not a big problem, but creates an inaccurate group stock because some variation stocks may be added multiple times)
 			if ( $parent_manages_stock && 'parent' === $variation_manages_stock ) {
 				$variation_quantity = $parent_stock;
 			}
@@ -662,10 +676,10 @@ class Dicha_Skroutz_Feed_Creator {
 					// continue foreach loop to next group variation
 					continue;
 				}
-				else {
-					$group_quantity += $variation_quantity;
-				}
 			}
+
+			// Add variation quantity to group quantity
+			$group_quantity += $variation_quantity;
 
 
 			if ( empty( $group_sku ) ) {
@@ -705,15 +719,16 @@ class Dicha_Skroutz_Feed_Creator {
 			}
 
 			/*
-			 * If variations have extra gallery images in some custom field, you can use this filter
-			 * to add these images in this array.
+			 * If variations have extra gallery images in some custom field, you can use this filter to add these images in this array.
 			 * If custom images are found, they are shown in the <additional_imageurl> nodes.
-			 * If no custom images found, then the parent's (variable) gallery images will be shown in this field.
+			 *
+			 * If all `$group_additional_images` are null, then the parent's additional images are used.
+			 * Return an empty array if you don't want to add any additional images to your group.
 			 */
-			$variation_additional_images = apply_filters( 'dicha_skroutz_feed_custom_variation_additional_images', [], $variation, $parent_product, $this->feed_type );
+			$variation_additional_images = apply_filters( 'dicha_skroutz_feed_custom_variation_additional_images', null, $variation, $parent_product, $has_size_variations, $this->feed_type );
 
-			if ( ! empty( $variation_additional_images ) ) {
-				$group_additional_images = array_merge( $group_additional_images, $variation_additional_images );
+			if ( is_array( $variation_additional_images ) ) {
+				$group_additional_images = array_merge( ( $group_additional_images ?? [] ), $variation_additional_images );
 			}
 
 			$variation_id = $variation->get_id();
@@ -777,12 +792,17 @@ class Dicha_Skroutz_Feed_Creator {
 		$variable_group_data['quantity'] = $group_quantity;
 		$variable_group_data['image']    = $group_image;
 
-		// if not additional images found for variations, then use parents gallery images
-		$group_additional_images = array_unique( array_filter( $group_additional_images ) );
-
-		if ( empty( $group_additional_images ) ) {
+		// if additional images NOT SET for group (all null), then use parents gallery images (if group has empty array intentionally, keep it empty)
+		if ( ! is_array( $group_additional_images ) ) {
 			$group_additional_images = $this->data_helper->skroutz_get_additional_images( $parent_product );
 		}
+		else {
+			$group_additional_images = array_unique( $group_additional_images );
+		}
+
+		$group_additional_images = array_filter( $group_additional_images, function ( $image ) use ( $group_image ) {
+			return ! empty( $image ) && $image !== $group_image;
+		} );
 
 		if ( ! empty( $group_additional_images ) ) {
 			$variable_group_data['additional_imageurl'] = $group_additional_images;
@@ -1205,11 +1225,10 @@ class Dicha_Skroutz_Feed_Creator {
 		}
 
 		// Zip XML
-		// todo always create zip
-		if ( apply_filters( 'dicha_skroutz_feed_zip_xml', false, $this->feed_type ) && class_exists( 'ZipArchive' ) ) {
+		if ( apply_filters( 'dicha_skroutz_feed_zip_xml', true, $this->feed_type ) && class_exists( 'ZipArchive' ) ) {
 
 			$zip = new ZipArchive();
-			$success_open = $zip->open( $filename_with_path . '.zip', ZipArchive::CREATE );
+			$success_open = $zip->open( $filename_with_path . '.zip', ZipArchive::CREATE | ZipArchive::OVERWRITE );
 
 			if ( $success_open === true ) {
 				$zip->addFile( $filename_with_path, $feed_filename );
@@ -1279,9 +1298,11 @@ class Dicha_Skroutz_Feed_Creator {
 				}
 			}
 			else {
+				// clean text from illegal characters that will break the XML
+				$value = $this->sanitize_xml_text( $value );
 
 				// don't print empty nodes
-				if ( $value === '' || $value === NULL ) continue;
+				if ( $value === '' ) continue;
 
 				if ( in_array( $node_name, $this->fields_in_cdata ) ) {
 					$xml_data->addChildCData( $node_name, (string) $value );
@@ -1291,6 +1312,27 @@ class Dicha_Skroutz_Feed_Creator {
 				}
 			}
 		}
+	}
+
+
+	/**
+	 * Remove characters that are not allowed in XML 1.0 documents.
+	 *
+	 * @param mixed $value
+	 *
+	 * @return string
+	 */
+	private function sanitize_xml_text( $value ): string {
+
+		if ( $value === null ) {
+			return '';
+		}
+
+		// Remove ASCII control characters that are illegal in XML 1.0
+		// Allowed controls in XML 1.0 are: \x09 (tab), \x0A (lf), \x0D (cr)
+		$value = preg_replace( '/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u', ' ', (string) $value );
+
+		return trim( $value );
 	}
 
 
