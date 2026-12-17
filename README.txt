@@ -1,11 +1,12 @@
 === XML Feed for Skroutz & BestPrice for WooCommerce ===
 Contributors: dichagr, theogk
 Tags: skroutz, bestprice, xml, feed, marketplace
-Stable tag: 1.2.4
-Requires at least: 5.6
-Tested up to: 7.0
-WC requires at least: 6.2.0
-WC tested up to: 10.7
+Version: 1.3.0
+Stable tag: 1.3.0
+Requires at least: 6.0
+Tested up to: 7.2
+WC requires at least: 6.5.0
+WC tested up to: 11.3.2
 Requires PHP: 7.4
 License: GPL-2.0+
 License URI: http://www.gnu.org/licenses/gpl-2.0.txt
@@ -30,8 +31,13 @@ This plugin will help you to easily pass the strict and challenging Skroutz XML 
 - Full support for product variations with the new format required for Skroutz marketplace. Variations are grouped by size attributes. "Non-size" variations like color etc. appear in the feed as separate products, as per Skroutz requirements.
 - Exclude or include products in the feed based on category, and/or tag from the plugin settings. If you need more control, there is a developer-friendly way to include/exclude products programmatically.
 - Hide out of stock products from the feed, or products on backorder.
-- NEW: Set a global price increase that will modify all product prices in the XML feed.
-- NEW: Set a custom "Skroutz price" per product or variation that will be used instead of the regular price in the XML feed.
+- NEW: Private feed URL. The feed file name gets a random part, so nobody can guess its URL and copy your products and prices. It is on from the start on new installs; existing shops switch to it with one checkbox, and the old URL keeps working until you remove it. A "Copy URL" button copies the URL to give to Skroutz and BestPrice.
+- NEW: Skroutz Specifications. Choose up to 10 product attributes (e.g. Material) to send to Skroutz as specifications, with their names and values. Where an attribute creates variations, each feed entry gets the values of its own variations.
+- NEW: Outlet and Expiration Date. Mark products as outlet from a product tag, a custom field or a new field on the product and variation page. Send an expiration date (food, cosmetics, supplements) from a custom field or a new date field on the product page.
+- NEW: Season, Size Fit, Author and Country of Origin, from a product attribute or a custom field. Country of Origin can also be a fixed text, for all products or only for those without their own value.
+- NEW: AI assistant support (WordPress Abilities API, over MCP). Off until you allow it. An AI assistant can explain why a product is or is not in the feed, show its XML entry without generating the feed, list the products that lack an EAN, image, category or price, check values against the Skroutz rules, and report the duration and memory of the last generations. With your permission, and after your yes to each change, it can also change the plugin settings and mark products as outlet or set their expiration date.
+- Set a global price increase that will modify all product prices in the XML feed.
+- Set a custom "Skroutz price" per product or variation that will be used instead of the regular price in the XML feed.
 - Choose between long and short descriptions for product display. If one description is empty, the other is used as fallback.
 - Use the new native WooCommerce v9.2+ field for EAN/Barcode, or let this plugin create a new custom field for you.
 - Select multiple attributes for manufacturer, color, and size fields.
@@ -56,8 +62,8 @@ This plugin will help you to easily pass the strict and challenging Skroutz XML 
 
 = Minimum Requirements =
 
-* WooCommerce 6.2.0 or later
-* WordPress 5.6 or later
+* WooCommerce 6.5.0 or later
+* WordPress 6.0 or later
 * Minimum server PHP memory limit: 256MB (Recommended: 512MB)
 
 == Screenshots ==
@@ -89,6 +95,28 @@ Yes, the plugin adheres to all requirements and specifications of Skroutz.gr and
  = Does the plugin support product variations? =
 Yes, the plugin supports variations! Variations are grouped by size attributes. "Non-size" variations like color etc. appear in the feed as separate products, as per Skroutz requirements.
 
+ = What is the private feed URL, and how do I switch to it? =
+The feed is a public file. If its name is always `skroutz.xml`, anyone who guesses the URL can download your products and prices. The private feed URL adds a random part to the file name (e.g. `skroutz-1a2b3c4d5e6f7a8b.xml`), so only Skroutz, BestPrice and whoever you give the URL to can read it.
+New installs use a private URL from the start: there is nothing to do. On existing shops the feed keeps its old URL after the update, until you switch:
+1. Go to Digital Challenge > Skroutz/BestPrice XML, tick "Use a private feed URL" in the "Feed URL" section and press "Save Changes". This cannot be undone from the settings page.
+2. In the "XML Feed Tools" section, press "Update XML feed" if the page says that the file at the new URL is created at the next generation. Then copy the new URL with the "Copy URL" button. This is the only place that shows it.
+3. Change the feed URL in your Skroutz and BestPrice merchant accounts, and in every other marketplace or service that reads your feed. If a service reads the zip file, give it the same URL ending in `.xml.zip`.
+4. Until you remove the old URL, every generation also writes the feed to the old URL, so no marketplace gets an error or an outdated file while you switch.
+5. When all of them read the new URL, press "Remove the old URL". The old URL stops working at once, so the plugin asks you to confirm first.
+If the private URL ever leaks, press "Change the private URL" to get a new one. The current URL stops working at once, so give the new one to every marketplace again.
+
+ = Can I send Outlet and Expiration Date to Skroutz? =
+Yes. In the "Optional product data" section of the settings, choose where each value comes from. Outlet can come from a product tag (handy for many products at once), a custom field, or a new "Skroutz outlet" field on each product and variation. Expiration Date can come from a custom field or a new date field on the product page; it is written as YYYY-MM-DD and applies to all variations of a product.
+
+ = Can I send product attributes like Material as Skroutz Specifications? =
+Yes. In "Optional product data" > "Specifications", choose up to 10 product attributes. Each one is written with the attribute name and the product's values. Attributes that already go to their own field (Manufacturer, Color, Size, Season etc.) are not repeated as specifications for the products where that field has a value.
+
+ = Can I send Season, Size Fit, Author or Country of Origin? =
+Yes, from a product attribute or a custom field of the product (for variable products, of the parent product). Country of Origin can also be a fixed text, e.g. "Greece", for all products or only for those without their own value. If you choose nothing, the feed stays as it was.
+
+ = Can an AI assistant work with the plugin? Is it safe? =
+Yes, if you allow it in Digital Challenge > AI assistant. It is off by default. With "Read only", an assistant connected to your site (over MCP, with the free MCP Adapter plugin and WordPress 6.9 or newer) can answer questions such as why a product is not in the feed, how it will look in the XML, or which products lack an EAN or image. It changes nothing. With "Read and change settings" (for 24 hours, or permanently if you confirm it), it can also change the plugin settings and mark products as outlet or set their expiration date, but only after it shows you the change and you say yes. Every settings change is kept in the plugin's change log. The assistant cannot generate the feed, change its own access level, or delete data.
+
  = Can I set a custom price in the XML feed that will be different from the price in my eshop? =
 Yes, you have two options. You can set a global price increase (percentage) that will modify all product prices in the XML feed.
 Or you can set a custom "Skroutz price" per product or variation that will be used instead of the regular price in the XML feed.
@@ -112,7 +140,7 @@ Please read the [documentation for developers](https://doc.clickup.com/2582906/p
 Yes, you can enable the XML monitor and enter your email in the appropriate field in plugin settings and you will get notified if the XML has not updated for over 4 hours (also customizable).
 
  = What are the system requirements for using this plugin? =
-The plugin requires WooCommerce 6.2.0 or later and WordPress 5.6 or later.
+The plugin requires WooCommerce 6.5.0 or later and WordPress 6.0 or later.
 The recommended available PHP memory for optimal performance is 512MB-1024MB+.
 It is optimized to run on servers with low resources and the minimum PHP memory officially required is 256MB, but it can run with even lower memory for small-sized eshops.
 
@@ -125,6 +153,21 @@ It is optimized to run on servers with low resources and the minimum PHP memory 
 4. Setup the plugin settings navigating through the left main menu: Digital Challenge > Skroutz/BestPrice XML
 
 == Changelog ==
+
+= 1.3.0 =
+*Release Date - 17 Dec 2026*
+* Feature: The feed can include Skroutz Specifications: the product attributes chosen in the settings, each with its name and values.
+* Feature: The feed can include Outlet and Expiration Date, from a custom field or a new field on the product page (Outlet also on each variation, and from a product tag).
+* Feature: The feed can include Season, Size Fit, Author and Country of Origin, from a product attribute or a custom field; Country of Origin also from a fixed text.
+* Feature: AI assistants, off until you allow them in Digital Challenge → AI assistant, can read the feed status, errors, settings and their change log; explain why a product or variation is or is not in the feed, with its price and availability, and show its XML entry without generating the feed; list the products that lack an EAN, image, category or price and the values that break a Skroutz rule; read the Skroutz XML rules, the duration, memory and product counts of the last 10 generations, and the names of the categories, tags and attributes. With your permission, and after your yes to each change, they can change the plugin's settings and mark products outlet or set their Expiration Date.
+* Feature: A "Copy URL" button next to the feed URL to submit to Skroutz and BestPrice.
+* Improvement: Basic logging writes all feed runs of a day into one WooCommerce log file; full logging keeps one file per run.
+* Improvement: Password-protected products are no longer included in the feed.
+* Security: The feed file name gets a random part so nobody can guess its URL: on new installs always, on existing shops after "Use a private feed URL" (the old URL keeps working until you remove it). The feed folder gets an index.php so servers do not list it.
+* Performance: Building the feed uses less peak memory in the XML stage.
+* Fix: "View XML" opens the latest feed, not a copy cached by the browser.
+* Fix: Multiple minor fixes.
+* Compatibility: Requires WordPress 6.0 and WooCommerce 6.5.0 or newer; checked with WordPress 7.2 and WooCommerce 11.3.2.
 
 = 1.2.4 =
 *Release Date - 22 Apr 2026*

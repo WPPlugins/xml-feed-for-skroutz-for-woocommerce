@@ -6,6 +6,27 @@
 class Dicha_Skroutz_Feed_Creator {
 
 	/**
+	 * If the last create_feed() call was refused because another generation is running.
+	 *
+	 * @var bool
+	 */
+	private bool $blocked_by_lock = false;
+
+	/**
+	 * The lock of the running generation.
+	 *
+	 * @var Dicha_Skroutz_Feed_Generation_Lock|null
+	 */
+	private ?Dicha_Skroutz_Feed_Generation_Lock $lock = null;
+
+	/**
+	 * If the running generation lost its lock (another run took it over).
+	 *
+	 * @var bool
+	 */
+	private bool $lock_lost = false;
+
+	/**
 	 * The plugin options (user settings).
 	 * @var array $options
 	 */
@@ -48,11 +69,38 @@ class Dicha_Skroutz_Feed_Creator {
 	private array $xml_creation_errors = [];
 
 	/**
+	 * The number of nodes handed to the XML build, null until then.
+	 * @var int|null
+	 */
+	private ?int $nodes_count = null;
+
+	/**
 	 * Script execution start time.
 	 *
 	 * @var float
 	 */
 	private float $start_full_time = 0.0;
+
+	/**
+	 * Memory in use (bytes) when the generation started.
+	 *
+	 * @var int
+	 */
+	private int $start_memory = 0;
+
+	/**
+	 * Peak memory (bytes) of the PHP process when the generation started.
+	 *
+	 * @var int
+	 */
+	private int $peak_memory_before = 0;
+
+	/**
+	 * Number of product ids the product query returned.
+	 *
+	 * @var int
+	 */
+	private int $products_queried = 0;
 
 	/**
 	 * XML generation completed time.
@@ -76,6 +124,41 @@ class Dicha_Skroutz_Feed_Creator {
 	private array $fields_in_cdata = [];
 
 	/**
+	 * The optional fields (season, size_fit, author, country_of_origin) of the feed.
+	 *
+	 * @var Dicha_Skroutz_Feed_Optional_Fields|null
+	 */
+	private ?Dicha_Skroutz_Feed_Optional_Fields $optional_fields = null;
+
+	/**
+	 * The Specifications (product attributes written as spec nodes) of the feed.
+	 *
+	 * @var Dicha_Skroutz_Feed_Specifications|null
+	 */
+	private ?Dicha_Skroutz_Feed_Specifications $specifications = null;
+
+	/**
+	 * The Outlet and Expiration Date of the feed (also read from the variations).
+	 *
+	 * @var Dicha_Skroutz_Feed_Entry_Fields|null
+	 */
+	private ?Dicha_Skroutz_Feed_Entry_Fields $entry_fields = null;
+
+	/**
+	 * The outlet ('Y' or '') of the variation group being built.
+	 *
+	 * @var string
+	 */
+	private string $entry_group_outlet = '';
+
+	/**
+	 * The outlet ('Y' or '') of the parent of the variable product being built, inherited by its size variations.
+	 *
+	 * @var string
+	 */
+	private string $entry_parent_outlet = '';
+
+	/**
 	 * If a language switch is active.
 	 *
 	 * @var bool
@@ -93,7 +176,7 @@ class Dicha_Skroutz_Feed_Creator {
 	/**
 	 * Constructor.
 	 *
-	 * @param string $feed_type
+	 * @param string $feed_type The feed type, empty for the default skroutz.
 	 */
 	public function __construct( string $feed_type = '' ) {
 
@@ -108,7 +191,81 @@ class Dicha_Skroutz_Feed_Creator {
 	 */
 	public function create_feed(): bool {
 
+		$this->blocked_by_lock = false;
+
+		$this->lock_lost = false;
+		$this->lock      = new Dicha_Skroutz_Feed_Generation_Lock( $this->feed_type );
+		$lock            = $this->lock;
+
+		if ( ! $lock->acquire() ) {
+			$this->blocked_by_lock = true;
+			$this->log_generation_refused();
+			return false;
+		}
+
+		try {
+			return $this->run_generation();
+		}
+		finally {
+			$lock->release();
+		}
+	}
+
+
+	/**
+	 * Tells if the last create_feed() call was refused because another generation is running.
+	 *
+	 * @return bool
+	 */
+	public function was_blocked_by_lock(): bool {
+
+		return $this->blocked_by_lock;
+	}
+
+
+	/**
+	 * Refreshes the lock of this run (throttled inside the lock). If the lock was lost, logs a warning and flags the run to stop.
+	 *
+	 * @return void
+	 */
+	private function heartbeat(): void {
+
+		if ( $this->lock_lost || null === $this->lock || $this->lock->refresh() ) return;
+
+		$this->lock_lost = true;
+
+		Dicha_Skroutz_Feed_Log::log(
+			sprintf( 'XML generation stopped for feed type %s: the generation lock was lost to another run.', $this->feed_type ),
+			'warning'
+		);
+	}
+
+
+	/**
+	 * Writes in the log that a generation was refused because another one is running.
+	 *
+	 * @return void
+	 */
+	private function log_generation_refused(): void {
+
+		Dicha_Skroutz_Feed_Log::log(
+			sprintf( 'XML generation skipped for feed type %s: another generation is already running.', $this->feed_type ),
+			'warning'
+		);
+	}
+
+
+	/**
+	 * Runs the generation, once the lock is taken.
+	 *
+	 * @return bool True if XML creation was successful. False otherwise.
+	 */
+	private function run_generation(): bool {
+
+		$this->reset_run_state();
 		$this->start_full_time = microtime( true );
+		$this->start_memory       = memory_get_usage( true );
+		$this->peak_memory_before = memory_get_peak_usage( true );
 
 		// echo '<pre>';
 
@@ -119,14 +276,15 @@ class Dicha_Skroutz_Feed_Creator {
 
 		// echo '<pre>'; print_r( $this->options ); echo '</pre>';
 
-		// Add compatibility with RightPress - Pricepep - WooCommerce Dynamic Pricing, Discounts & Fees
-		add_filter( 'rp_wcdpd_request_is_product_feed', '__return_true' );
+		// Build product data for export, in the feed context (compatibility with RightPress dynamic pricing)
+		Dicha_Skroutz_Feed_Feed_Context::run( fn() => $this->build_product_export_data() );
 
-		// Build product data for export
-		$this->build_product_export_data();
+		$this->heartbeat();
 
-		// Add compatibility with RightPress - Pricepep - WooCommerce Dynamic Pricing, Discounts & Fees
-		remove_filter( 'rp_wcdpd_request_is_product_feed', '__return_true' );
+		if ( $this->lock_lost ) {
+			$this->end_lost_run();
+			return false;
+		}
 
 		// Create XML and save
 		$this->saveXML();
@@ -135,18 +293,89 @@ class Dicha_Skroutz_Feed_Creator {
 		// write log data
 		$this->write_logs();
 
+		$this->generation_finished( empty( $this->xml_creation_errors ) ? 'success' : 'failed' );
+
 		return empty( $this->xml_creation_errors );
+	}
+
+	/**
+	 * Empties the state of a previous run on the same object.
+	 *
+	 * @return void
+	 */
+	private function reset_run_state(): void {
+
+		$this->products_for_export  = [];
+		$this->products_with_errors = [];
+		$this->xml_creation_errors  = [];
+		$this->nodes_count          = null;
+	}
+
+	/**
+	 * Ends a run that lost its lock and frees its nodes.
+	 *
+	 * @return void
+	 */
+	private function end_lost_run(): void {
+
+		$this->generation_finished( 'lock_lost' );
+		$this->products_for_export = [];
+	}
+
+	/**
+	 * Hands over the nodes and empties the property, so the caller holds the only copy.
+	 *
+	 * @return array
+	 */
+	private function take_nodes(): array {
+
+		$nodes                     = $this->products_for_export;
+		$this->nodes_count         = count( $nodes );
+		$this->products_for_export = [];
+
+		return $nodes;
+	}
+
+	/**
+	 * Fires the action with the numbers of the run that just ended.
+	 *
+	 * @param string $result One of success, failed, lock_lost.
+	 *
+	 * @return void
+	 */
+	private function generation_finished( string $result ): void {
+
+		$run = [
+			'feed_type'          => $this->feed_type,
+			'started_at'         => (int) floor( $this->start_full_time ),
+			'duration'           => round( microtime( true ) - $this->start_full_time, 2 ),
+			'memory_start'       => $this->start_memory,
+			'memory_peak_before' => $this->peak_memory_before,
+			'memory_peak'        => memory_get_peak_usage( true ),
+			'memory_limit'       => (int) $this->memory_limit,
+			'products_queried'   => $this->products_queried,
+			'products_exported'  => $this->nodes_count ?? count( $this->products_for_export ),
+			'products_skipped'   => count( $this->products_with_errors ),
+			'result'             => $result,
+			'errors'             => array_values( $this->xml_creation_errors ),
+			'trigger'            => Dicha_Skroutz_Feed_Generation_Stats::current_trigger(),
+		];
+
+		do_action( 'dicha_skroutz_feed/generation/finished', $run );
 	}
 
 
 	/**
 	 * Gets all products for export and fills an array with their export data.
 	 *
+	 * @param array|null $skroutz_products The products the query already returned (the preview), or null to run the query.
+	 *
 	 * @return void
 	 */
-	private function build_product_export_data(): void {
+	private function build_product_export_data( ?array $skroutz_products = null ): void {
 
-		$skroutz_products = $this->collect_products_for_export();
+		$skroutz_products = $skroutz_products ?? $this->collect_products_for_export();
+		$this->products_queried = count( $skroutz_products );
 		// var_dump( $skroutz_products );
 
 		$product_counter = 0;
@@ -175,12 +404,18 @@ class Dicha_Skroutz_Feed_Creator {
 				$product_id = apply_filters( 'wpml_object_id', $original_lang_product_id, 'product', true, 'el' );
 			}
 
-			$product_counter ++;
+			++$product_counter;
 
 			if ( $product_counter >= 20 ) {
 				$product_counter = 0;
 
 				$this->maybe_flush_runtime_cache();
+
+				$this->heartbeat();
+
+				if ( $this->lock_lost ) {
+					return;
+				}
 			}
 
 			// if ( $product_id != 1186 ) continue; // Skroutz variable with Size + Color
@@ -217,9 +452,13 @@ class Dicha_Skroutz_Feed_Creator {
 					$this->get_simple_product_data( $product )
 				);
 
-				$data_contain_no_errors = $this->detect_data_errors( $node_data );
+				$node_data += $this->optional_fields->for_node( $product );
+				$node_data += $this->entry_fields->for_node( $product );
+				$node_data += $this->specifications->for_node( $product, $node_data );
 
 				$node_data = apply_filters( 'dicha_skroutz_feed_custom_node_data', $node_data, $product, [], $this->feed_type );
+
+				$data_contain_no_errors = $this->detect_data_errors( $node_data );
 
 				if ( $data_contain_no_errors ) {
 					$this->products_for_export[ $unique_id ] = $node_data;
@@ -231,9 +470,7 @@ class Dicha_Skroutz_Feed_Creator {
 				$variations_groups = [];
 
 				// 1. find variation atts and available variations
-				$cat_supports_vars_nodes   = empty( array_intersect( $product->get_category_ids(), $this->options['cats_with_no_vars_support'] ) );
-				$size_var_atts_for_product = $cat_supports_vars_nodes ? $this->options['size'] : [];
-				$size_var_atts_for_product = (array) apply_filters( 'dicha_skroutz_feed_size_vars_atts_for_product', $size_var_atts_for_product, $product, $this->options['size'], $this->feed_type );
+				$size_var_atts_for_product = Dicha_Skroutz_Feed_Attributes::size_attributes_for_product( $product, $this->options, $this->feed_type );
 				$available_variations      = $product->get_available_variations( 'objects' );
 				$variation_attributes      = $product->get_variation_attributes();
 				$has_size_variations       = $this->has_size_options( $variation_attributes, $size_var_atts_for_product );
@@ -284,21 +521,8 @@ class Dicha_Skroutz_Feed_Creator {
 					// Detect if a variation with "Any" size or "Any" color exists ("Any" === empty string)
 					// If "Any" attribute is color or size, we must skip the variation because of skroutz requirements
 					// If "Any" attribute is something else, it doesn't bother us, and the script will continue as usual
-					foreach ( $variation_attributes as $attribute_slug => $attribute_value ) {
-						if ( empty( $attribute_value ) ) {
-
-							// in this point, the $attribute_slug is already sanitized,
-							// so we need to fetch the original (unsanitized) slug with non english chars,
-							// to check inside $this->options which contains the unsanitized slugs
-							// Checked for greek slugs
-							if ( isset( $this->wc_product_attributes_sanitized[ $attribute_slug ] ) ) {
-								$attribute_slug = $this->wc_product_attributes_sanitized[ $attribute_slug ];
-							}
-
-							if ( in_array( $attribute_slug, $size_var_atts_for_product ) || in_array( $attribute_slug, $this->options['color'] ) ) {
-								continue 2;
-							}
-						}
+					if ( [] !== Dicha_Skroutz_Feed_Attributes::any_size_or_color( $variation_attributes, $size_var_atts_for_product, $this->options['color'], $this->wc_product_attributes_sanitized ) ) {
+						continue;
 					}
 
 					// if exist variations with attributes that are not "size", then split to "variations groups"
@@ -371,7 +595,20 @@ class Dicha_Skroutz_Feed_Creator {
 					$groups_skus_list = [];
 					$groups_count     = count( $variations_groups );
 
+					// the optional fields come from the parent product, read once for every group
+					$optional_nodes = $this->optional_fields->for_node( $product );
+
+					$entry_parent_values = $this->entry_fields->values( $product );
+
+					$specs_parent_values = $this->specifications->values( $product );
+
 					foreach ( $variations_groups as $variations_group ) {
+
+						$group_lowest_price = 0.0;
+
+						// with size variations the outlet is written inside each <variation>, never on the product
+						$this->entry_parent_outlet = $entry_parent_values['outlet'];
+						$this->entry_group_outlet  = $has_size_variations ? '' : $this->entry_fields->group_outlet( $entry_parent_values['outlet'], $variations_group['group_variations'] );
 
 						// gather variable (parent) product data
 						$node_data = array_merge(
@@ -380,13 +617,22 @@ class Dicha_Skroutz_Feed_Creator {
 								'name' => $variations_group['group_name']
 							],
 							$parent_level_data,
-							$this->get_variations_group_data( $product, $variations_group['group_variations'], $has_size_variations, $groups_skus_list, $groups_count ),
+							$this->get_variations_group_data( $product, $variations_group['group_variations'], $has_size_variations, $groups_skus_list, $groups_count, $group_lowest_price ),
 						);
+
+						// a colour group (with or without sizes) has its own price: the free shipping threshold applies to the lowest price of its variations, as for a simple product
+						if ( ! $has_size_variations || $groups_count > 1 ) {
+							$node_data['shipping_costs'] = $this->data_helper->skroutz_get_shipping( $product, $group_lowest_price );
+						}
+
+						$node_data += $optional_nodes;
+						$node_data += $this->entry_fields->for_group( $entry_parent_values, $this->entry_group_outlet );
+						$node_data += $this->specifications->for_group( $specs_parent_values, $variations_group['group_variations'], $node_data );
+
+						$node_data = apply_filters( 'dicha_skroutz_feed_custom_node_data', $node_data, $product, $variations_group, $this->feed_type );
 
 						// check if errors exist
 						$data_contain_no_errors = $this->detect_data_errors( $node_data );
-
-						$node_data = apply_filters( 'dicha_skroutz_feed_custom_node_data', $node_data, $product, $variations_group, $this->feed_type );
 
 						if ( $data_contain_no_errors ) {
 							$this->products_for_export[ $variations_group['unique_id'] ] = $node_data;
@@ -409,12 +655,171 @@ class Dicha_Skroutz_Feed_Creator {
 	 */
 	public function create_feed_manual_mode(): void {
 
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You are not allowed to generate the XML feed.', 'xml-feed-for-skroutz-for-woocommerce' ), '', [ 'response' => 403 ] );
+		}
+
+		check_admin_referer( 'dicha_skroutz_feed_create_feed' );
+
 		$feed_generation_result = $this->create_feed();
 		$result_param_value     = $feed_generation_result ? 1 : 0;
 
-		// enable this after testing
-		wp_redirect( admin_url( 'admin.php?page=' . DICHA_SKROUTZ_FEED_SLUG . '&feed_success=' . $result_param_value ) );
+		if ( $this->was_blocked_by_lock() ) {
+			$result_param_value = 2;
+		}
+
+		wp_safe_redirect( admin_url( 'admin.php?page=' . DICHA_SKROUTZ_FEED_SLUG . '&feed_success=' . $result_param_value . '&dicha_skroutz_feed_notice=' . wp_create_nonce( 'dicha_skroutz_feed_feed_result' ) ) );
 		exit;
+	}
+
+
+	/**
+	 * The error of a preview that cannot run, or null: the build ends with flush_runtime_cache(), which would
+	 * empty the whole persistent object cache of a site whose drop-in cannot flush only the runtime cache.
+	 *
+	 * @return WP_Error|null
+	 */
+	public static function preview_unavailable(): ?WP_Error {
+
+		if ( wp_using_ext_object_cache() && ! ( function_exists( 'wp_cache_supports' ) && wp_cache_supports( 'flush_runtime' ) ) ) {
+			return new WP_Error(
+				'dicha_skroutz_feed_preview_unavailable',
+				'The preview needs WordPress 6.1 or an object-cache drop-in that can flush only the runtime cache.',
+				[ 'status' => 503 ]
+			);
+		}
+
+		return null;
+	}
+
+
+	/**
+	 * Builds the feed data of one product with the generation's own code, without a generation.
+	 * It takes no lock and writes no file, option or log. The filters of a generation run too.
+	 *
+	 * @param int $product_id The simple product, or the parent of the variations.
+	 *
+	 * @return array|WP_Error [ 'in_query' => bool, 'nodes' => array, 'errors' => array ], or the error
+	 *                        dicha_skroutz_feed_preview_unavailable when the build would empty a persistent object cache.
+	 *                        It can also be dicha_skroutz_feed_preview_query_widened (500) when a filter makes the query return another product.
+	 */
+	public function preview_product( int $product_id ) {
+
+		$result = $this->preview_products( [ $product_id ] );
+
+		if ( is_wp_error( $result ) ) {
+			return $result;
+		}
+
+		$result['in_query'] = in_array( $product_id, $result['in_query'], true );
+
+		return $result;
+	}
+
+
+	/**
+	 * Builds the feed data of a few products with the generation's own code, without a generation.
+	 * Works as preview_product(): no lock, no file, option or log; the filters of a generation run too.
+	 *
+	 * @param array $product_ids The ids of simple products or of the parents of variations.
+	 *
+	 * @return array|WP_Error [ 'in_query' => int[], 'nodes' => array, 'errors' => array ] (in_query: the asked ids the
+	 *                        feed query returns, ascending), the error dicha_skroutz_feed_preview_unavailable when the
+	 *                        build would empty a persistent object cache, or dicha_skroutz_feed_preview_query_widened
+	 *                        when a filter makes the query return a product that was not asked (no build runs).
+	 */
+	public function preview_products( array $product_ids ) {
+
+		$unavailable = self::preview_unavailable();
+
+		if ( $unavailable ) {
+			return $unavailable;
+		}
+
+		$asked = array_values( array_unique( array_filter( array_map( 'intval', $product_ids ), fn( $id ) => $id > 0 ) ) );
+
+		if ( [] === $asked ) {
+			return [
+				'in_query' => [],
+				'nodes'    => [],
+				'errors'   => [],
+			];
+		}
+
+		// A client filter on the query may widen it: without the limit a long build would read an unset one.
+		$this->find_max_memory_limit();
+
+		$this->products_for_export  = [];
+		$this->products_with_errors = [];
+
+		$this->init_options();
+		$this->init_data_helper();
+		$this->setup_wc_attributes_list();
+
+		$narrow_query = function ( $query_args ) use ( $asked ) {
+
+			$include = ( is_array( $query_args ) && ! empty( $query_args['include'] ) ) ? array_map( 'intval', (array) $query_args['include'] ) : [];
+			$common  = [] === $include ? $asked : array_values( array_intersect( $asked, $include ) );
+
+			$query_args['include'] = [] === $common ? [ 0 ] : $common;
+
+			return $query_args;
+		};
+
+		add_filter( 'dicha_skroutz_feed_product_query_args', $narrow_query, PHP_INT_MAX );
+
+		try {
+			$queried = $this->collect_products_for_export();
+			$found   = array_values( array_unique( array_map( 'intval', $queried ) ) );
+
+			// A filter that ignores "include" would make the build run on the whole catalogue.
+			if ( [] !== array_diff( $found, $asked ) ) {
+				return $this->preview_query_widened_error();
+			}
+
+			sort( $found );
+
+			if ( [] !== $found ) {
+				Dicha_Skroutz_Feed_Feed_Context::run( fn() => $this->build_product_export_data( $queried ) );
+			}
+		}
+		finally {
+			remove_filter( 'dicha_skroutz_feed_product_query_args', $narrow_query, PHP_INT_MAX );
+		}
+
+		return [
+			'in_query' => $found,
+			'nodes'    => $this->products_for_export,
+			'errors'   => $this->products_with_errors,
+		];
+	}
+
+
+	/**
+	 * The error of a preview whose query returned a product that was not asked for.
+	 *
+	 * @return WP_Error
+	 */
+	private function preview_query_widened_error(): WP_Error {
+
+		return new WP_Error(
+			'dicha_skroutz_feed_preview_query_widened',
+			'A plugin or theme filter makes the feed query return products that were not asked for, so the preview was not built.',
+			[ 'status' => 500 ]
+		);
+	}
+
+
+	/**
+	 * The options of the feed generation, after the filter `dicha_skroutz_feed_custom_options`.
+	 *
+	 * @return array
+	 */
+	public function feed_options(): array {
+
+		$this->init_options();
+
+		return $this->options;
 	}
 
 
@@ -426,10 +831,10 @@ class Dicha_Skroutz_Feed_Creator {
 	private function init_options(): void {
 
 		$options = [
-			'manufacturer'              => $this->prefix_attributes( get_option( 'dicha_skroutz_feed_manufacturer', [] ) ),
-			'color'                     => $this->prefix_attributes( get_option( 'dicha_skroutz_feed_color', [] ) ),
-			'size'                      => $this->prefix_attributes( get_option( 'dicha_skroutz_feed_size', [] ) ),
-			'title_attributes'          => $this->prefix_attributes( get_option( 'dicha_skroutz_feed_title_attributes', [] ) ),
+			'manufacturer'              => Dicha_Skroutz_Feed_Attributes::prefix( get_option( 'dicha_skroutz_feed_manufacturer', [] ) ),
+			'color'                     => Dicha_Skroutz_Feed_Attributes::prefix( get_option( 'dicha_skroutz_feed_color', [] ) ),
+			'size'                      => Dicha_Skroutz_Feed_Attributes::prefix( get_option( 'dicha_skroutz_feed_size', [] ) ),
+			'title_attributes'          => Dicha_Skroutz_Feed_Attributes::prefix( get_option( 'dicha_skroutz_feed_title_attributes', [] ) ),
 			'xml_availability'          => get_option( 'dicha_skroutz_feed_availability' ),
 			'include_backorders'        => get_option( 'dicha_skroutz_feed_include_backorders' ),
 			'description'               => get_option( 'dicha_skroutz_feed_description', 'short' ),
@@ -441,6 +846,8 @@ class Dicha_Skroutz_Feed_Creator {
 			'cats_incl_mode'            => get_option( 'dicha_skroutz_incl_excl_mode_categories' ),
 			'tags_incl_mode'            => get_option( 'dicha_skroutz_incl_excl_mode_tags' ),
 			'cats_with_no_vars_support' => (array) apply_filters( 'dicha_skroutz_feed_cats_with_no_variations_support', [], $this->feed_type ),
+			'optional_fields'           => Dicha_Skroutz_Feed_Optional_Fields::stored_configs(),
+			'specifications'            => Dicha_Skroutz_Feed_Specifications::stored_slugs(),
 		];
 
 		$this->options = apply_filters( 'dicha_skroutz_feed_custom_options', $options, $this->feed_type );
@@ -454,9 +861,16 @@ class Dicha_Skroutz_Feed_Creator {
 	 */
 	private function init_data_helper(): void {
 
-		require_once( 'class-dc-skroutz-feed-data-helper.php' );
+		require_once 'class-dc-skroutz-feed-data-helper.php';
 
 		$this->data_helper = new Dicha_Skroutz_Feed_Data_Helper( $this->options, $this->feed_type );
+
+		$this->optional_fields = new Dicha_Skroutz_Feed_Optional_Fields( (array) ( $this->options['optional_fields'] ?? [] ) );
+		$this->entry_fields    = new Dicha_Skroutz_Feed_Entry_Fields( (array) ( $this->options['optional_fields'] ?? [] ) );
+		$this->specifications  = new Dicha_Skroutz_Feed_Specifications(
+			(array) ( $this->options['specifications'] ?? [] ),
+			Dicha_Skroutz_Feed_Specifications::own_nodes( $this->options )
+		);
 	}
 
 
@@ -476,6 +890,7 @@ class Dicha_Skroutz_Feed_Creator {
 			'virtual'      => false,
 			'downloadable' => false,
 			'stock_status' => wc_string_to_bool( $this->options['include_backorders'] ) ? [ 'instock', 'onbackorder' ] : 'instock',
+			'has_password' => false,
 		];
 
 		// include/exclude products by category
@@ -509,7 +924,7 @@ class Dicha_Skroutz_Feed_Creator {
 	/**
 	 * Builds node data for simple products.
 	 *
-	 * @param $product WC_Product_Simple
+	 * @param WC_Product_Simple $product The product.
 	 *
 	 * @return array
 	 */
@@ -539,7 +954,7 @@ class Dicha_Skroutz_Feed_Creator {
 	/**
 	 * Builds node data for variable products (Only parent-related data).
 	 *
-	 * @param $parent_product WC_Product_Variable
+	 * @param WC_Product_Variable $parent_product The parent variable product.
 	 *
 	 * @return array
 	 */
@@ -567,10 +982,11 @@ class Dicha_Skroutz_Feed_Creator {
 	 * @param bool                   $has_size_variations True if parent product has "size" variation attributes
 	 * @param array                  $groups_skus_list    A list with unique group SKUs
 	 * @param int                    $groups_count        The total number of variation groups
+	 * @param float                  $lowest_price        Output: the lowest get_price() of the variations that stay in the feed
 	 *
 	 * @return array
 	 */
-	private function get_variations_group_data( WC_Product_Variable $parent_product, array $group_variations, bool $has_size_variations, array &$groups_skus_list, int $groups_count ): array {
+	private function get_variations_group_data( WC_Product_Variable $parent_product, array $group_variations, bool $has_size_variations, array &$groups_skus_list, int $groups_count, float &$lowest_price = 0.0 ): array {
 
 		// Protect against product data error - All groups with no size vars, should have exactly 1 group variation
 		// Usually with variations not showing in product page because their variations attributes were removed
@@ -616,6 +1032,7 @@ class Dicha_Skroutz_Feed_Creator {
 
 		// if variations have "skroutz price" (triggers parent price recalculation in the end)
 		$variations_have_skroutz_price = false;
+		$kept_prices                   = [];
 
 		foreach ( $group_variations as $variation ) {
 
@@ -680,6 +1097,8 @@ class Dicha_Skroutz_Feed_Creator {
 
 			// Add variation quantity to group quantity
 			$group_quantity += $variation_quantity;
+
+			$kept_prices[] = (float) $variation->get_price();
 
 
 			if ( empty( $group_sku ) ) {
@@ -751,7 +1170,7 @@ class Dicha_Skroutz_Feed_Creator {
 			}
 			else {
 				// detect if "skroutz price" exists at least on one group variation (sufficient to trigger parent price recalculation)
-				if (  ! $variations_have_skroutz_price && max( 0.0, $variation->get_meta( 'dicha_skroutz_feed_price' ) ) > 0 ) {
+				if ( ! $variations_have_skroutz_price && Dicha_Skroutz_Feed_Product_Fields::skroutz_price( $variation ) > 0 ) {
 					$variations_have_skroutz_price = true;
 				}
 
@@ -766,9 +1185,16 @@ class Dicha_Skroutz_Feed_Creator {
 					'mpn'            => $this->data_helper->skroutz_get_mpn( $variation, 'not_inherit_from_parent' ), // if empty, then empty, don't inherit
 					'ean'            => $this->data_helper->skroutz_get_ean( $variation ),
 				];
+
+				$variation_outlet = $this->entry_fields->variation_outlet( $variation, $this->entry_parent_outlet );
+				if ( '' !== $variation_outlet ) {
+					$variation_nodes[ array_key_last( $variation_nodes ) ]['outlet'] = $variation_outlet;
+				}
 			}
 		}
 
+
+		$lowest_price = empty( $kept_prices ) ? 0.0 : min( $kept_prices );
 
 		// if group sku empty, then all variations have no sku in their own tab, so get from parent
 		if ( empty( $group_sku ) ) {
@@ -841,8 +1267,9 @@ class Dicha_Skroutz_Feed_Creator {
 			if ( ! empty( $variation_nodes ) ) {
 				$variable_group_data['variations'] = $variation_nodes;
 
-				// also recalculate group price if variations have "skroutz price"
-				if ( $variations_have_skroutz_price ) {
+				// also recalculate group price if variations have "skroutz price", or if the parent has
+				// several groups (each group shows the lowest price of its own variations)
+				if ( $variations_have_skroutz_price || $groups_count > 1 ) {
 					$variable_group_data['price_with_vat'] = min( array_column( $variation_nodes, 'price_with_vat' ) );
 				}
 			}
@@ -859,7 +1286,8 @@ class Dicha_Skroutz_Feed_Creator {
 	/**
 	 * Checks if a "size" attribute exists.
 	 *
-	 * @param $variation_attributes array of variation attributes slugs and values
+	 * @param array $variation_attributes Variation attribute slugs and values.
+	 * @param array $size_var_atts_for_product Size attribute slugs of the product.
 	 *
 	 * @return bool True if a "size" attribute exists.
 	 */
@@ -871,7 +1299,8 @@ class Dicha_Skroutz_Feed_Creator {
 	/**
 	 * Checks if any non "size" attribute exists.
 	 *
-	 * @param $variation_attributes array of variation attributes slugs and values
+	 * @param array $variation_attributes Variation attribute slugs and values.
+	 * @param array $size_var_atts_for_product Size attribute slugs of the product.
 	 *
 	 * @return bool True if any non "size" attribute exists.
 	 */
@@ -883,7 +1312,7 @@ class Dicha_Skroutz_Feed_Creator {
 	/**
 	 * Checks if a "color" attribute exists.
 	 *
-	 * @param $variation_attributes array of variation attributes slugs and values
+	 * @param array $variation_attributes Variation attribute slugs and values.
 	 *
 	 * @return bool True if a "color" attribute exists.
 	 */
@@ -893,24 +1322,9 @@ class Dicha_Skroutz_Feed_Creator {
 
 
 	/**
-	 * Adds the 'pa_' prefix to attributes slugs, only if missing.
-	 *
-	 * @param $atts_array string[] Attributes slugs.
-	 *
-	 * @return string[]
-	 */
-	private function prefix_attributes( array $atts_array ): array {
-		return array_map( function( $v ) {
-			if ( empty( $v ) ) return $v;
-			return strpos( $v, 'pa_' ) === 0 ? $v : 'pa_' . $v;
-			}, $atts_array );
-	}
-
-
-	/**
 	 * Detect if WP_Errors exist in node data and also adds the problematic node to the errors array.
 	 *
-	 * @param $node_data array The node data.
+	 * @param array $node_data The node data.
 	 *
 	 * @return bool True if no errors found. False otherwise.
 	 */
@@ -937,7 +1351,7 @@ class Dicha_Skroutz_Feed_Creator {
 	/**
 	 * Prepares error data to be printed in log files.
 	 *
-	 * @param $error_data array Original error data containing WP_Errors.
+	 * @param array $error_data Original error data containing WP_Errors.
 	 *
 	 * @return array|false Error data ready for printing in log file, or false if no errors remain after removing unwanted errors.
 	 */
@@ -972,15 +1386,18 @@ class Dicha_Skroutz_Feed_Creator {
 
 
 	/**
-	 * Creates a new WC log file and prints script info and products with errors.
+	 * Writes the run info to the WC log: one file per day for basic logging, one file
+	 * per run for full logging (which also lists the products with errors).
 	 *
 	 * @return void
 	 */
 	private function write_logs(): void {
 
-		$log_level = get_option( 'dicha_skroutz_feed_log_level', 'minimal' );
+		$log_level = Dicha_Skroutz_Feed_Log::level();
 
 		if ( 'disabled' === $log_level ) return;
+
+		$errors_in_readable_form = [];
 
 		if ( 'full' === $log_level ) {
 			$errors_in_readable_form = array_filter( array_map( [ $this, 'prepare_error_for_printing' ], $this->products_with_errors ) );
@@ -990,8 +1407,11 @@ class Dicha_Skroutz_Feed_Creator {
 		$xml_generation_duration = intval( $this->xml_generation_time - $this->start_full_time );
 		$full_script_duration    = intval( microtime( true ) - $this->start_full_time );
 
-		$logger  = wc_get_logger();
-		$context = [ 'source' => DICHA_SKROUTZ_FEED_SLUG . '-' . get_date_from_gmt( $start_time, 'Hi' ) ];
+		$logger = wc_get_logger();
+
+		// Basic logging: one file per day. Full logging: one file per run.
+		$source  = 'full' === $log_level ? DICHA_SKROUTZ_FEED_SLUG . '-' . get_date_from_gmt( $start_time, 'Hi' ) : DICHA_SKROUTZ_FEED_SLUG;
+		$context = [ 'source' => $source ];
 
 		if ( ! empty( $this->xml_creation_errors ) ) {
 			$logger->critical( 'XML file generation failed. Errors: ' . implode( ', ', $this->xml_creation_errors ), $context );
@@ -1077,12 +1497,16 @@ class Dicha_Skroutz_Feed_Creator {
 			$memory_limit = '1G';
 		}
 
-		$this->memory_limit = preg_replace_callback('/^\s*([\d.]+)\s*(?:([kmgt]?)b?)?\s*$/i', function($matches) {
+		$this->memory_limit = preg_replace_callback('/^\s*([\d.]+)\s*(?:([kmgt]?)b?)?\s*$/i', function ( $matches ) {
 			switch ( strtolower( $matches[2] ) ) {
-				case 't': $matches[1] *= 1024;
-				case 'g': $matches[1] *= 1024;
-				case 'm': $matches[1] *= 1024;
-				case 'k': $matches[1] *= 1024;
+				case 't':
+					$matches[1] *= 1024;
+				case 'g':
+					$matches[1] *= 1024;
+				case 'm':
+					$matches[1] *= 1024;
+				case 'k':
+					$matches[1] *= 1024;
 			}
 			return $matches[1];
 		}, $memory_limit );
@@ -1095,15 +1519,7 @@ class Dicha_Skroutz_Feed_Creator {
 	 * @return void
 	 */
 	private function setup_wc_attributes_list(): void {
-
-		global $wc_product_attributes;
-
-		foreach ( $wc_product_attributes as $wc_product_attribute_slug => $wc_product_attribute_obj ) {
-
-			if ( ! isset( $wc_product_attribute_obj->attribute_id ) || $wc_product_attribute_obj->attribute_id < 1 ) continue;
-
-			$this->wc_product_attributes_sanitized[ 'pa_' . sanitize_title( $wc_product_attribute_obj->attribute_name ) ] = $wc_product_attribute_slug;
-		}
+		$this->wc_product_attributes_sanitized = Dicha_Skroutz_Feed_Attributes::original_slugs();
 	}
 
 
@@ -1162,44 +1578,35 @@ class Dicha_Skroutz_Feed_Creator {
 	 */
 	private function saveXML(): void {
 
-		require_once( 'mod_simplexml.php' );
-
 		echo "#========================================================================#\n";
 		echo "-> Saving Products XML...\n";
 
-		$data_for_export = [];
+		$created_at = '';
 
 		try {
-			$dt = new DateTime( "now", new DateTimeZone( 'Europe/Athens' ) );
-			$data_for_export['created_at'] = $dt->format( 'Y-m-d H:i:s' );
+			$dt         = new DateTime( 'now', new DateTimeZone( 'Europe/Athens' ) );
+			$created_at = $dt->format( 'Y-m-d H:i:s' );
 		}
 		catch ( Exception $e ) {}
 
-		$data_for_export['products'] = $this->products_for_export;
+		$xml_datas = $this->build_xml( $this->take_nodes(), $created_at );
 
-		$this->decide_nodes_for_cdata();
-
-		// creating object of SimpleXMLElement
-		$xml_data = new Dicha_SimpleXMLElement_Extension( '<?xml version="1.0" encoding="UTF-8"?><mywebstore></mywebstore>' );
-
-		// function call to convert array to xml
-		$this->xmlProcess( $data_for_export, $xml_data );
-
-		$dom                     = new DOMDocument( "1.0" );
-		$dom->preserveWhiteSpace = false;
-		$dom->formatOutput       = apply_filters( 'dicha_skroutz_feed_format_output', true, $this->feed_type );
-		$dom->loadXML( $xml_data->asXML(), LIBXML_PARSEHUGE );
+		// keep the previous feed when the new one is not valid XML
+		if ( null === $xml_datas ) {
+			$this->xml_creation_errors[] = 'The feed is not valid XML, the previous file is kept';
+			return;
+		}
 
 		// Include the required files for WP_Filesystem
 		if ( ! function_exists( 'WP_Filesystem' ) ) {
-			require_once( ABSPATH . 'wp-admin/includes/file.php' );
+			require_once ABSPATH . 'wp-admin/includes/file.php';
 		}
 
 		// Initialize the WP_Filesystem
 		global $wp_filesystem;
 		WP_Filesystem();
 
-		$xml_location_path = Dicha_Skroutz_Feed_Admin::get_default_feed_filepath();
+		$xml_location_path = Dicha_Skroutz_Feed_Paths::get_default_feed_filepath();
 
 		// create folder inside /uploads/ if not exist
 		if ( ! $wp_filesystem->exists( $xml_location_path ) ) {
@@ -1211,16 +1618,22 @@ class Dicha_Skroutz_Feed_Creator {
 			}
 		}
 
-		$feed_filename = Dicha_Skroutz_Feed_Admin::get_feed_filename( $this->feed_type ) . '.xml';
-		$filename_with_path = $xml_location_path . $feed_filename;
+		Dicha_Skroutz_Feed_Folder::protect( $xml_location_path );
+		Dicha_Skroutz_Feed_Folder::remove_stale_temp_files( $xml_location_path, $this->feed_type );
 
-		// save XML
-		$xml_datas = $dom->saveXML();
+		$filename_with_path = Dicha_Skroutz_Feed_Paths::feed_file_path( Dicha_Skroutz_Feed_Paths::get_feed_filename( $this->feed_type ) );
 
-		$file_creation_result = $wp_filesystem->put_contents( $filename_with_path, $xml_datas );
+		// write to temporary files and rename them over the final ones when complete, so nobody downloads a half-written feed
+		$tmp_suffix   = '.' . wp_generate_password( 8, false ) . '.tmp';
+		$tmp_xml_path = $filename_with_path . $tmp_suffix;
+		$tmp_zip_path = $filename_with_path . '.zip' . $tmp_suffix;
+
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- a failure is reported through File_Writer::failure(), no warning with the random path reaches a log
+		$file_creation_result = @$wp_filesystem->put_contents( $tmp_xml_path, $xml_datas );
 
 		if ( ! $file_creation_result ) {
-			$this->xml_creation_errors[] = 'Could not create the file: ' . $filename_with_path;
+			$this->xml_creation_errors[] = Dicha_Skroutz_Feed_File_Writer::failure( $filename_with_path );
+			$this->remove_temp_files( [ $tmp_xml_path ] );
 			return;
 		}
 
@@ -1228,19 +1641,116 @@ class Dicha_Skroutz_Feed_Creator {
 		if ( apply_filters( 'dicha_skroutz_feed_zip_xml', true, $this->feed_type ) && class_exists( 'ZipArchive' ) ) {
 
 			$zip = new ZipArchive();
-			$success_open = $zip->open( $filename_with_path . '.zip', ZipArchive::CREATE | ZipArchive::OVERWRITE );
+			$success_open = $zip->open( $tmp_zip_path, ZipArchive::CREATE | ZipArchive::OVERWRITE );
 
 			if ( $success_open === true ) {
-				$zip->addFile( $filename_with_path, $feed_filename );
+				$zip->addFile( $tmp_xml_path, Dicha_Skroutz_Feed_Paths::get_base_feed_filename( $this->feed_type ) . '.xml' );
 				$zip->close();
 			}
+		}
+
+		$writer = new Dicha_Skroutz_Feed_File_Writer( $wp_filesystem );
+
+		if ( ! $writer->replace( $tmp_xml_path, $filename_with_path ) ) {
+			$this->xml_creation_errors[] = Dicha_Skroutz_Feed_File_Writer::failure( $filename_with_path );
+			$this->remove_temp_files( [ $tmp_xml_path, $tmp_zip_path ] );
+			return;
+		}
+
+		if ( file_exists( $tmp_zip_path ) && ! $writer->replace( $tmp_zip_path, $filename_with_path . '.zip' ) ) {
+			$this->xml_creation_errors[] = Dicha_Skroutz_Feed_File_Writer::failure( $filename_with_path . '.zip' );
+			$this->remove_temp_files( [ $tmp_zip_path ] );
+			return;
+		}
+
+		// the copy of the old file can take long on a host without hard links
+		$this->heartbeat();
+
+		$refresh_error = Dicha_Skroutz_Feed_Folder::refresh_old_file( $xml_location_path, $this->feed_type, $filename_with_path );
+
+		if ( '' !== $refresh_error ) {
+			$this->xml_creation_errors[] = $refresh_error;
+			return;
 		}
 
 		echo "-> Saving: DONE!\n";
 		echo "#========================================================================#\n";
 
 		// save last successful run time in UTC timestamp
-		update_option( 'dicha_skroutz_feed_last_run', current_time( 'timestamp', true ), false );
+		Dicha_Skroutz_Feed_Last_Run::record( time() );
+	}
+
+
+	/**
+	 * Builds the whole feed document from the product nodes. Writes no file, option or log.
+	 *
+	 * @param array  $nodes      The product nodes (the `nodes` of preview_products()).
+	 * @param string $created_at The created_at time (Y-m-d H:i:s, Europe/Athens), empty for no created_at node.
+	 *
+	 * @return string|null The XML document, or null when it is not well-formed.
+	 */
+	public function build_xml( array $nodes, string $created_at = '' ): ?string {
+
+		require_once 'mod_simplexml.php';
+
+		$this->decide_nodes_for_cdata();
+
+		// creating object of SimpleXMLElement
+		$xml_data = new Dicha_SimpleXMLElement_Extension( '<?xml version="1.0" encoding="UTF-8"?><mywebstore></mywebstore>' );
+
+		// function call to convert array to xml
+		if ( '' !== $created_at ) {
+			$this->xmlProcess( [ 'created_at' => $created_at ], $xml_data );
+		}
+
+		$this->xmlProcess( [ 'products' => $nodes ], $xml_data );
+
+		// the nodes are in the XML object now: free them before the string and the DOM are made
+		unset( $nodes );
+		if ( function_exists( 'gc_mem_caches' ) ) {
+			gc_mem_caches();
+		}
+
+		$dom                     = new DOMDocument( '1.0' );
+		$dom->preserveWhiteSpace = false; // phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase -- DOM property.
+		$dom->formatOutput       = apply_filters( 'dicha_skroutz_feed_format_output', true, $this->feed_type ); // phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase -- DOM property.
+		$xml_string              = $xml_data->asXML();
+		unset( $xml_data );
+		$previous_errors = libxml_use_internal_errors( true );
+		$loaded          = $dom->loadXML( $xml_string, LIBXML_PARSEHUGE );
+		libxml_clear_errors();
+		libxml_use_internal_errors( $previous_errors );
+		unset( $xml_string );
+
+		if ( ! $loaded ) {
+			return null;
+		}
+
+		$xml = $dom->saveXML();
+
+		return false === $xml ? null : $xml;
+	}
+
+
+	/**
+	 * Deletes the temporary files of a failed XML save.
+	 *
+	 * @param string[] $paths The paths of the temporary files.
+	 *
+	 * @return void
+	 */
+	private function remove_temp_files( array $paths ): void {
+
+		global $wp_filesystem;
+
+		foreach ( $paths as $path ) {
+			wp_delete_file( $path );
+
+			// a FTP or SSH filesystem owns the file: the PHP user cannot delete it
+			if ( file_exists( $path ) && 'direct' !== $wp_filesystem->method ) {
+				$wp_filesystem->delete( $path, false, 'f' );
+			}
+		}
 	}
 
 
@@ -1255,9 +1765,9 @@ class Dicha_Skroutz_Feed_Creator {
 	 * Weight: Can be missing 100% *** can NOT be all empty *** can NOT be only one node, at least 2 even if one of them empty *** can be some filled, some missing, some empty
 	 *
 	 *
-	 * @param $data        array
-	 * @param $xml_data Dicha_SimpleXMLElement_Extension | SimpleXMLElement
-	 * @param $parent_node string
+	 * @param array $data The data to turn into XML nodes.
+	 * @param Dicha_SimpleXMLElement_Extension $xml_data The XML object the nodes are added to.
+	 * @param string $parent_node The name of the parent node.
 	 *
 	 * @return void
 	 */
@@ -1275,6 +1785,10 @@ class Dicha_Skroutz_Feed_Creator {
 				$node_name = (string) $key;
 			}
 
+			if ( 'specifications' === $node_name && is_array( $value ) ) {
+				Dicha_Skroutz_Feed_Specifications::write_xml( $xml_data, $value, in_array( 'spec', $this->fields_in_cdata, true ) );
+				continue;
+			}
 
 			if ( is_array( $value ) ) {
 
@@ -1283,12 +1797,13 @@ class Dicha_Skroutz_Feed_Creator {
 					// Exception: if additional images, then don't create sub-nodes, but add same-level nodes
 					if ( in_array( $node_name, $this->fields_in_cdata ) ) {
 						foreach ( $value as $additional_img_url ) {
-							$xml_data->addChildCData( $node_name, (string) $additional_img_url );
+							$xml_data->addChildCData( $node_name, Dicha_Skroutz_Feed_Xml_Text::decode( $node_name, $this->sanitize_xml_text( $additional_img_url ) ) );
 						}
 					}
 					else {
 						foreach ( $value as $additional_img_url ) {
-							$xml_data->addChild( $node_name, (string) $additional_img_url );
+							$child    = $xml_data->addChild( $node_name );
+							$child[0] = Dicha_Skroutz_Feed_Xml_Text::decode( $node_name, $this->sanitize_xml_text( $additional_img_url ) );
 						}
 					}
 				}
@@ -1305,10 +1820,12 @@ class Dicha_Skroutz_Feed_Creator {
 				if ( $value === '' ) continue;
 
 				if ( in_array( $node_name, $this->fields_in_cdata ) ) {
-					$xml_data->addChildCData( $node_name, (string) $value );
+					$xml_data->addChildCData( $node_name, Dicha_Skroutz_Feed_Xml_Text::decode( $node_name, (string) $value ) );
 				}
 				else {
-					$xml_data->addChild( $node_name, (string) $value );
+					// write as escaped text: addChild( $name, $value ) leaves a bare & unescaped; entities WordPress stores (&amp;) are decoded first, so they are not escaped twice
+					$child    = $xml_data->addChild( $node_name );
+					$child[0] = Dicha_Skroutz_Feed_Xml_Text::decode( $node_name, (string) $value );
 				}
 			}
 		}
@@ -1318,7 +1835,7 @@ class Dicha_Skroutz_Feed_Creator {
 	/**
 	 * Remove characters that are not allowed in XML 1.0 documents.
 	 *
-	 * @param mixed $value
+	 * @param mixed $value The raw text value.
 	 *
 	 * @return string
 	 */
@@ -1328,11 +1845,7 @@ class Dicha_Skroutz_Feed_Creator {
 			return '';
 		}
 
-		// Remove ASCII control characters that are illegal in XML 1.0
-		// Allowed controls in XML 1.0 are: \x09 (tab), \x0A (lf), \x0D (cr)
-		$value = preg_replace( '/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u', ' ', (string) $value );
-
-		return trim( $value );
+		return Dicha_Skroutz_Feed_Xml_Text::clean( $value );
 	}
 
 
@@ -1349,8 +1862,13 @@ class Dicha_Skroutz_Feed_Creator {
 			'category',
 			'description',
 			'image',
-			'additional_imageurl'
+			'additional_imageurl',
+			'season',
+			'size_fit',
+			'author',
+			'country_of_origin',
+			'expiration_date',
+			'spec'
 		], $this->feed_type );
 	}
-
 }

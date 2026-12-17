@@ -16,8 +16,8 @@ class Dicha_Skroutz_Feed_Data_Helper {
 	/**
 	 * Initializes the helper class.
 	 *
-	 * @param $options   array The plugin options (user settings).
-	 * @param $feed_type string The feed type.
+	 * @param array $options The plugin options (user settings).
+	 * @param string $feed_type The feed type.
 	 */
 	public function __construct( array $options, string $feed_type ) {
 
@@ -26,16 +26,28 @@ class Dicha_Skroutz_Feed_Data_Helper {
 		$this->default_qty_for_instock = (int) apply_filters( 'dicha_skroutz_feed_default_qty_for_products_instock', 10, $this->feed_type );
 		$this->categories_to_exclude   = apply_filters( 'dicha_skroutz_feed_excluded_cats_from_category_tree', [], $this->feed_type );
 		$this->default_vat             = apply_filters( 'dicha_skroutz_feed_default_vat', '24', $this->feed_type );
-		$this->availability_meta_key   = apply_filters( 'dicha_skroutz_feed_availability_meta_key', 'dicha_skroutz_feed_custom_availability', $this->feed_type );
+		$this->availability_meta_key   = self::availability_meta_key( $this->feed_type );
 		$this->weight_unit_for_export  = strtolower( trim( apply_filters( 'dicha_skroutz_feed_weight_unit_for_export', 'g', $this->feed_type ) ) );
 		$this->weight_unit_for_export  = in_array( $this->weight_unit_for_export, [ 'g', 'kg' ] ) ? $this->weight_unit_for_export : 'g';
 	}
 
 
 	/**
+	 * The post meta key of the per-product availability value, after its filter.
+	 *
+	 * @param string $feed_type The feed type.
+	 *
+	 * @return string
+	 */
+	public static function availability_meta_key( string $feed_type ): string {
+		return apply_filters( 'dicha_skroutz_feed_availability_meta_key', Dicha_Skroutz_Feed_Product_Fields::AVAILABILITY_META, $feed_type );
+	}
+
+
+	/**
 	 * Checks if a product should be excluded from XML.
 	 *
-	 * @param $product WC_Product
+	 * @param WC_Product $product The product.
 	 *
 	 * @return bool True to exclude.
 	 */
@@ -48,8 +60,8 @@ class Dicha_Skroutz_Feed_Data_Helper {
 	/**
 	 * Checks if a variation should be excluded from XML.
 	 *
-	 * @param $variation WC_Product_Variation
-	 * @param $parent_product WC_Product_Variable
+	 * @param WC_Product_Variation $variation The product variation.
+	 * @param WC_Product_Variable $parent_product The parent variable product.
 	 *
 	 * @return bool True to exclude.
 	 */
@@ -64,13 +76,13 @@ class Dicha_Skroutz_Feed_Data_Helper {
 	/**
 	 * Getter for product name.
 	 *
-	 * @param $product   WC_Product
-	 * @param $name_base string|NULL
-	 * @param $variation WC_Product_Variation|NULL
+	 * @param WC_Product $product The product.
+	 * @param string|null $name_base The base name to build the product name from.
+	 * @param WC_Product_Variation|null $variation The product variation.
 	 *
 	 * @return string
 	 */
-	public function skroutz_get_name( WC_Product $product, ?string $name_base = NULL, $variation = NULL ): string {
+	public function skroutz_get_name( WC_Product $product, ?string $name_base = null, $variation = null ): string {
 
 		// Find default name
 		$name_base = is_string( $name_base ) ? $name_base : $product->get_name();
@@ -83,9 +95,9 @@ class Dicha_Skroutz_Feed_Data_Helper {
 		 * If this filter is used and anything else than NULL is returned, then this value will be returned immediately.
 		 * This saves time because the rest function code will not be executed at all.
 		 */
-		$pre_product_name = apply_filters( 'dicha_skroutz_feed_custom_product_name_pre', NULL, $product, $name_base, $variation, $this->feed_type );
+		$pre_product_name = apply_filters( 'dicha_skroutz_feed_custom_product_name_pre', null, $product, $name_base, $variation, $this->feed_type );
 
-		if ( NULL !== $pre_product_name ) {
+		if ( null !== $pre_product_name ) {
 			return $pre_product_name;
 		}
 
@@ -100,41 +112,39 @@ class Dicha_Skroutz_Feed_Data_Helper {
 			// Get allowed attributes that are not used for variations (Variation attributes are included in $name_base already)
 			$attributes_to_add = array_filter(
 				$attributes,
-				function( $val, $key ) use( $allowed_taxonomies_in_title ) {
+				function ( $val, $key ) use ( $allowed_taxonomies_in_title ) {
 					return in_array( $key, $allowed_taxonomies_in_title ) && ! $val->get_variation();
 				}, ARRAY_FILTER_USE_BOTH );
 
 			// transform WC_Product_Attribute objects to WP_Term objects
-			$terms_to_add = array_map( function( $wc_attribute ) { return $wc_attribute->get_terms(); }, $attributes_to_add );
+			$terms_to_add = array_map( function ( $wc_attribute ) {
+				return $wc_attribute->get_terms();
+			}, $attributes_to_add );
 
-			// Add support for custom taxonomies
-			if ( in_array( 'pa_woo__product_brand', $allowed_taxonomies_in_title ) ) {
-				// Support for native WooCommerce Brands
-				$terms_to_add = array_merge( $terms_to_add, [ 'woo__product_brand' => $this->get_wc_brands_native( $product ) ] );
-			}
-			if ( in_array( 'pa_yith_product_brand', $allowed_taxonomies_in_title ) ) {
-				// Support for YITH Brands Add-On
-				$terms_to_add = array_merge( $terms_to_add, [ 'yith_product_brand' => $this->get_yith_brands_terms( $product ) ] );
-			}
-			if ( in_array( 'pa_pwb-brand', $allowed_taxonomies_in_title ) ) {
-				// Support for Perfect Brands for WooCommerce
-				$terms_to_add = array_merge( $terms_to_add, [ 'pwb-brand' => $this->get_perfect_brands_terms( $product ) ] );
+			// Brands: appended in the order WooCommerce, YITH, Perfect Brands (the reverse of the table), whatever the order of the setting.
+			foreach ( array_reverse( Dicha_Skroutz_Feed_Brands::TAXONOMIES, true ) as $brand_value => $brand ) {
+				if ( in_array( 'pa_' . $brand_value, $allowed_taxonomies_in_title, true ) ) {
+					$terms_to_add = array_merge( $terms_to_add, [ $brand_value => Dicha_Skroutz_Feed_Brands::terms( $product, 'pa_' . $brand_value ) ] );
+				}
 			}
 		}
 
 		if ( ! empty( $terms_to_add ) ) {
 
-			// Split name to meaningful words to detect attribute names.
-			// Better than comparing whole string with strpos,
-			// because some attrs have small names like "S" (Small size) and won't be added if letter S exists in some random word.
-			// Search with strpos only when attribute name has more than one word.
+			/*
+			 * Split name to meaningful words to detect attribute names.
+			 * Better than comparing whole string with strpos, because some attrs
+			 * have small names like "S" (Small size) and would give false matches.
+			 * Search with mb_stripos only when attribute name has more than one word.
+			 */
 			$name_base_parts = preg_split( '/[\s,()]+/', mb_strtolower( $name_base, 'UTF-8' ), -1, PREG_SPLIT_NO_EMPTY );
 
 			foreach ( $terms_to_add as $term_objects ) {
 
 				foreach ( $term_objects as $term ) {
 
-					if ( count( explode( ' ', $term->name ) ) > 1 ) { // for multi-word names -> direct search in title
+					if ( count( explode( ' ', $term->name ) ) > 1 ) {
+						// for multi-word names -> direct search in title
 						if ( mb_stripos( $name_base, $term->name, 0, 'UTF-8' ) === false ) {
 							$term_names_to_append[] = $term->name;
 						}
@@ -155,8 +165,8 @@ class Dicha_Skroutz_Feed_Data_Helper {
 	/**
 	 * Getter for product link.
 	 *
-	 * @param      $product            WC_Product
-	 * @param      $remove_size_params bool
+	 * @param WC_Product $product The product.
+	 * @param bool $remove_size_params Whether to remove the size attribute query args from the URL.
 	 *
 	 * @return string
 	 */
@@ -165,8 +175,31 @@ class Dicha_Skroutz_Feed_Data_Helper {
 		$link = $product->get_permalink();
 
 		if ( $remove_size_params && ! empty( $this->options['size'] ) ) {
-			$size_params = array_map( function( $size_slug ) { return "attribute_$size_slug"; }, $this->options['size'] );
-			$link        = remove_query_arg( $size_params, $link );
+			$size_keys = array_map( function ( $size_slug ) {
+				return 'attribute_' . urldecode( $size_slug );
+			}, $this->options['size'] );
+
+			// Not remove_query_arg(): it decodes the keys of the arguments it keeps once per removed key, so a Greek-slug
+			// key came out broken and the result depended on the number of size attributes. The other arguments stay
+			// byte-for-byte as WooCommerce wrote them.
+			$fragment = '';
+			if ( false !== strpos( $link, '#' ) ) {
+				[ $link, $fragment ] = explode( '#', $link, 2 );
+				$fragment            = '#' . $fragment;
+			}
+
+			$link_parts = explode( '?', $link, 2 );
+
+			if ( isset( $link_parts[1] ) ) {
+				$pairs = array_filter( explode( '&', $link_parts[1] ), function ( $pair ) use ( $size_keys ) {
+					$key = urldecode( urldecode( explode( '=', $pair, 2 )[0] ) );
+
+					return ! in_array( $key, $size_keys, true );
+				} );
+				$link  = rtrim( $link_parts[0] . '?' . implode( '&', $pairs ), '?' );
+			}
+
+			$link .= $fragment;
 		}
 
 		return apply_filters( 'dicha_skroutz_feed_custom_link', $link, $product, $this->feed_type );
@@ -176,7 +209,7 @@ class Dicha_Skroutz_Feed_Data_Helper {
 	/**
 	 * Getter for product main image URL.
 	 *
-	 * @param $product WC_Product
+	 * @param WC_Product $product The product.
 	 *
 	 * @return string|WP_Error
 	 */
@@ -196,7 +229,7 @@ class Dicha_Skroutz_Feed_Data_Helper {
 	/**
 	 * Getter for product gallery images URLs.
 	 *
-	 * @param $product WC_Product
+	 * @param WC_Product $product The product.
 	 *
 	 * @return array
 	 */
@@ -218,7 +251,7 @@ class Dicha_Skroutz_Feed_Data_Helper {
 	/**
 	 * Getter for product category tree.
 	 *
-	 * @param $product WC_Product
+	 * @param WC_Product $product The product.
 	 *
 	 * @return string|WP_Error
 	 */
@@ -232,9 +265,9 @@ class Dicha_Skroutz_Feed_Data_Helper {
 		 * If this filter is used and anything else than NULL is returned, then this value will be returned immediately.
 		 * This saves time because the rest function code will not be executed at all.
 		 */
-		$pre_main_product_cat = apply_filters( 'dicha_skroutz_feed_custom_category_pre', NULL, $product, $this->categories_to_exclude, $this->feed_type );
+		$pre_main_product_cat = apply_filters( 'dicha_skroutz_feed_custom_category_pre', null, $product, $this->categories_to_exclude, $this->feed_type );
 
-		if ( NULL !== $pre_main_product_cat ) {
+		if ( null !== $pre_main_product_cat ) {
 			return $pre_main_product_cat;
 		}
 
@@ -298,7 +331,7 @@ class Dicha_Skroutz_Feed_Data_Helper {
 	/**
 	 * Getter for product description.
 	 *
-	 * @param $product WC_Product
+	 * @param WC_Product $product The product.
 	 *
 	 * @return string
 	 */
@@ -307,14 +340,20 @@ class Dicha_Skroutz_Feed_Data_Helper {
 		$description = $this->options['description'] === 'short' ? $product->get_short_description() : $product->get_description();
 		$description = apply_filters( 'dicha_skroutz_feed_custom_description', $description, $product, $this->options['description'], $this->feed_type );
 
-		return wp_filter_nohtml_kses( $description );
+		// Shortcode tags go, the text they wrap stays, nothing is rendered; then the HTML.
+		$description = Dicha_Skroutz_Feed_Shortcode_Text::strip_tags_keep_text( (string) $description );
+
+		// Plain text as the shop wrote it: tags stripped, entities decoded once, no added slashes (the XML writer escapes once).
+		$description = wp_strip_all_tags( (string) $description );
+
+		return html_entity_decode( $description, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
 	}
 
 
 	/**
 	 * Getter for product EAN code.
 	 *
-	 * @param $product WC_Product
+	 * @param WC_Product $product The product.
 	 *
 	 * @return string
 	 */
@@ -324,7 +363,7 @@ class Dicha_Skroutz_Feed_Data_Helper {
 		$dicha_skroutz_feed_enable_ean_field = get_option( 'dicha_skroutz_feed_enable_ean_field' );
 
 		if ( wc_string_to_bool( $dicha_skroutz_feed_enable_ean_field ) ) {
-			$ean = $product->get_meta( 'dicha_skroutz_feed_ean_barcode' );
+			$ean = $product->get_meta( Dicha_Skroutz_Feed_Product_Fields::EAN_META );
 		}
 
 		if ( empty( $ean ) && method_exists( $product, 'get_global_unique_id' ) ) {
@@ -338,8 +377,8 @@ class Dicha_Skroutz_Feed_Data_Helper {
 	/**
 	 * Getter for product MPN (SKU) code.
 	 *
-	 * @param $product WC_Product
-	 * @param $context string Options: 'view' or 'not_inherit_from_parent'.
+	 * @param WC_Product $product The product.
+	 * @param string $context Options: 'view' or 'not_inherit_from_parent'.
 	 *
 	 * @return string
 	 */
@@ -354,14 +393,14 @@ class Dicha_Skroutz_Feed_Data_Helper {
 	/**
 	 * Getter for product price.
 	 *
-	 * @param $product WC_Product
+	 * @param WC_Product $product The product.
 	 *
 	 * @return string|WP_Error
 	 */
 	public function skroutz_get_price( WC_Product $product ) {
 
 		$global_markup         = $this->options['global_markup'];
-		$product_skroutz_price = max( 0.0, $product->get_meta( 'dicha_skroutz_feed_price' ) );
+		$product_skroutz_price = Dicha_Skroutz_Feed_Product_Fields::skroutz_price( $product );
 
 		if ( ! empty( $product_skroutz_price ) ) {
 			$price_incl_tax = wc_get_price_including_tax( $product, [ 'price' => $product_skroutz_price ] );
@@ -386,7 +425,7 @@ class Dicha_Skroutz_Feed_Data_Helper {
 	/**
 	 * Getter for product VAT.
 	 *
-	 * @param $product WC_Product
+	 * @param WC_Product $product The product.
 	 *
 	 * @return float|string
 	 */
@@ -415,7 +454,7 @@ class Dicha_Skroutz_Feed_Data_Helper {
 	/**
 	 * Getter for product manufacturer.
 	 *
-	 * @param $product WC_Product
+	 * @param WC_Product $product The product.
 	 *
 	 * @return string
 	 */
@@ -427,17 +466,10 @@ class Dicha_Skroutz_Feed_Data_Helper {
 
 			foreach ( $this->options['manufacturer'] as $manufacturer_attribute ) {
 
-				if ( 'pa_woo__product_brand' === $manufacturer_attribute ) {
-					// Support for native WooCommerce Brands taxonomy
-					$manufacturer_name = implode( ', ', wp_list_pluck( $this->get_wc_brands_native( $product ), 'name' ) );
-				}
-				elseif ( 'pa_yith_product_brand' === $manufacturer_attribute ) {
-					// Support for YITH Brands Add-On
-					$manufacturer_name = implode( ', ', wp_list_pluck( $this->get_yith_brands_terms( $product ), 'name' ) );
-				}
-				elseif ( 'pa_pwb-brand' === $manufacturer_attribute ) {
-					// Support for Perfect Brands for WooCommerce
-					$manufacturer_name = implode( ', ', wp_list_pluck( $this->get_perfect_brands_terms( $product ), 'name' ) );
+				$brand_terms = Dicha_Skroutz_Feed_Brands::terms( $product, (string) $manufacturer_attribute );
+
+				if ( null !== $brand_terms ) {
+					$manufacturer_name = implode( ', ', wp_list_pluck( $brand_terms, 'name' ) );
 				}
 				else {
 					// Get regular attribute value
@@ -457,72 +489,9 @@ class Dicha_Skroutz_Feed_Data_Helper {
 
 
 	/**
-	 * Retrieves the native WooCommerce product brands associated with a given product.
-	 *
-	 * @param WC_Product $product
-	 *
-	 * @return array A WP_Term[] array with product brand term objects or an empty array if no brands are found or an error occurs.
-	 */
-	private function get_wc_brands_native( WC_Product $product ): array {
-
-		$wc_brands = get_the_terms( $product->get_id(), 'product_brand' );
-
-		if ( empty( $wc_brands ) || is_wp_error( $wc_brands ) ) {
-			return [];
-		}
-
-		return $wc_brands;
-	}
-
-
-	/**
-	 * Retrieves the terms associated with the Perfect Brands plugin 'pwb-brand' taxonomy for a given product.
-	 *
-	 * @param WC_Product $product The WooCommerce product object.
-	 *
-	 * @return array A WP_Term[] array representing the brands associated with the product,
-	 *               or an empty array if no brands are found or there is an error.
-	 */
-	private function get_perfect_brands_terms( WC_Product $product ): array {
-
-		$brands = get_the_terms( $product->get_id(), 'pwb-brand' );
-
-		if ( empty( $brands ) || is_wp_error( $brands ) ) {
-			return [];
-		}
-
-		return $brands;
-	}
-
-
-	/**
-	 * Retrieves the terms associated with the YITH Brands Add-On plugin 'yith_product_brand' taxonomy for a given product.
-	 *
-	 * @param WC_Product $product The WooCommerce product object.
-	 *
-	 * @return array A WP_Term[] array representing the brands associated with the product,
-	 *               or an empty array if no brands are found or there is an error.
-	 */
-	private function get_yith_brands_terms( WC_Product $product ): array {
-
-		if ( ! class_exists( 'YITH_WCBR', false ) ) {
-			return [];
-		}
-
-		$brands = get_the_terms( $product->get_id(), YITH_WCBR::$brands_taxonomy );
-
-		if ( empty( $brands ) || is_wp_error( $brands ) ) {
-			return [];
-		}
-
-		return $brands;
-	}
-
-
-	/**
 	 * Getter for product weight.
 	 *
-	 * @param $product WC_Product
+	 * @param WC_Product $product The product.
 	 *
 	 * @return float|int|string
 	 */
@@ -538,19 +507,22 @@ class Dicha_Skroutz_Feed_Data_Helper {
 
 
 	/**
-	 * Getter for product weight.
+	 * Getter for product shipping costs.
 	 *
-	 * @param $product WC_Product
+	 * @param WC_Product      $product The product.
+	 * @param float|int|null  $price   The price to compare with the free shipping threshold (a variation group's lowest price); null uses the product price.
 	 *
 	 * @return float|int|string
 	 */
-	public function skroutz_get_shipping( WC_Product $product ) {
+	public function skroutz_get_shipping( WC_Product $product, $price = null ) {
 
 		$shipping = '';
 
 		if ( isset( $this->options['flat_rate'] ) && $this->options['flat_rate'] != '' ) {
 
-			if ( ! empty( $this->options['flat_rate_free'] ) && floatval( $product->get_price() ) >= floatval( $this->options['flat_rate_free'] ) ) {
+			$compare_price = null === $price ? $product->get_price() : $price;
+
+			if ( ! empty( $this->options['flat_rate_free'] ) && floatval( $compare_price ) >= floatval( $this->options['flat_rate_free'] ) ) {
 				$shipping = 0;
 			}
 			else {
@@ -565,7 +537,7 @@ class Dicha_Skroutz_Feed_Data_Helper {
 	/**
 	 * Getter for product quantity.
 	 *
-	 * @param $product WC_Product
+	 * @param WC_Product $product The product.
 	 *
 	 * @return int|WP_Error
 	 */
@@ -605,7 +577,7 @@ class Dicha_Skroutz_Feed_Data_Helper {
 	/**
 	 * Getter for product color.
 	 *
-	 * @param $product WC_Product
+	 * @param WC_Product $product The product.
 	 *
 	 * @return string
 	 */
@@ -631,32 +603,7 @@ class Dicha_Skroutz_Feed_Data_Helper {
 			}
 			elseif ( 'variation' === $product_type ) {
 
-				$variation_colors = [];
-
-				// if a variation has multiple size attributes, keep all of them and separate with "/"
-				foreach ( $this->options['color'] as $color_attribute ) {
-
-					$color_value = $product->get_attribute( $color_attribute );
-
-					/**
-					 * Mod for greek (non-english) slugs.
-					 *
-					 * WC_Product_Variation::get_attribute() works differently from WC_Product::get_attribute()
-					 * because it returns the option slug for attributes with greek slug, instead of name.
-					 * So we need to fetch the term name for display ourselves.
-					 */
-					if ( ! taxonomy_exists( sanitize_title( $color_attribute ) ) && taxonomy_exists( $color_attribute ) ) {
-
-						$term        = get_term_by( 'slug', $color_value, $color_attribute );
-						$color_value = ! is_wp_error( $term ) && $term ? $term->name : $color_value;
-					}
-
-					if ( ! empty( $color_value ) ) {
-						$variation_colors[] = $color_value;
-					}
-				}
-
-				$color = implode( '/', $variation_colors );
+				$color = implode( '/', $this->variation_attribute_values( $product, $this->options['color'] ) );
 			}
 		}
 
@@ -667,7 +614,7 @@ class Dicha_Skroutz_Feed_Data_Helper {
 	/**
 	 * Getter for product size.
 	 *
-	 * @param $product WC_Product
+	 * @param WC_Product $product The product.
 	 *
 	 * @return string
 	 */
@@ -700,32 +647,7 @@ class Dicha_Skroutz_Feed_Data_Helper {
 			}
 			elseif ( 'variation' === $product_type ) {
 
-				$variation_sizes = [];
-
-				// if a variation has multiple size attributes, keep all of them and separate with "/"
-				foreach ( $this->options['size'] as $size_attribute ) {
-
-					$size_value = $product->get_attribute( $size_attribute );
-
-					/**
-					 * Mod for greek (non-english) slugs.
-					 *
-					 * WC_Product_Variation::get_attribute() works differently from WC_Product::get_attribute()
-					 * because it returns the option slug for attributes with greek slug, instead of name.
-					 * So we need to fetch the term name for display ourselves.
-					 */
-					if ( ! taxonomy_exists( sanitize_title( $size_attribute ) ) && taxonomy_exists( $size_attribute ) ) {
-
-						$term       = get_term_by( 'slug', $size_value, $size_attribute );
-						$size_value = ! is_wp_error( $term ) && $term ? $term->name : $size_value;
-					}
-
-					if ( ! empty( $size_value ) ) {
-						$variation_sizes[] = $size_value;
-					}
-				}
-
-				$size = implode( '/', $variation_sizes );
+				$size = implode( '/', array_unique( $this->variation_attribute_values( $product, $this->options['size'] ) ) );
 			}
 		}
 
@@ -734,9 +656,48 @@ class Dicha_Skroutz_Feed_Data_Helper {
 
 
 	/**
+	 * The display name of each attribute of a variation that has a value, in the order of the attributes.
+	 *
+	 * @param WC_Product $variation  The variation.
+	 * @param array      $attributes The attributes of the feed options (pa_ prefixed).
+	 *
+	 * @return string[]
+	 */
+	private function variation_attribute_values( WC_Product $variation, array $attributes ): array {
+
+		$values = [];
+
+		// if a variation has multiple attributes, keep all of them
+		foreach ( $attributes as $attribute ) {
+
+			$value = $variation->get_attribute( $attribute );
+
+			/**
+			 * Mod for greek (non-english) slugs.
+			 *
+			 * WC_Product_Variation::get_attribute() works differently from WC_Product::get_attribute()
+			 * because it returns the option slug for attributes with greek slug, instead of name.
+			 * So we need to fetch the term name for display ourselves.
+			 */
+			if ( ! taxonomy_exists( sanitize_title( $attribute ) ) && taxonomy_exists( $attribute ) ) {
+
+				$term  = get_term_by( 'slug', $value, $attribute );
+				$value = ! is_wp_error( $term ) && $term ? $term->name : $value;
+			}
+
+			if ( ! empty( $value ) ) {
+				$values[] = $value;
+			}
+		}
+
+		return $values;
+	}
+
+
+	/**
 	 * Getter for product availability.
 	 *
-	 * @param $product WC_Product
+	 * @param WC_Product $product The product.
 	 *
 	 * @return string|WP_Error
 	 */
@@ -770,23 +731,22 @@ class Dicha_Skroutz_Feed_Data_Helper {
 	/**
 	 * Get availability display text based on availability value.
 	 *
-	 * @param $availability_value string
+	 * @param string $availability_value The availability value.
 	 *
 	 * @return string|WP_Error
 	 */
 	public function skroutz_get_availability_text( string $availability_value ) {
 
-		$availability_options = Dicha_Skroutz_Feed_Admin::skroutz_get_availability_options();
+		$availability_options = Dicha_Skroutz_Feed_Availability::get_options();
 		$availability_text    = $availability_options[ $availability_value ] ?? '';
 
 		if ( empty( $availability_text ) ) {
 			return new WP_Error( '20', 'Μη έγκυρη τιμή διαθεσιμότητας' );
 		}
-		elseif( '5' === $availability_value ) {
+		elseif ( '5' === $availability_value ) {
 			return new WP_Error( '60', 'Απόκρυψη από το XML λόγω ρύθμισης' );
 		}
 
 		return $availability_text;
 	}
-
 }
